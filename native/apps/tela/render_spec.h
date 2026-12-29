@@ -51,6 +51,7 @@ struct VideoEncodeFlags {
 
 struct RenderSpec {
   std::string prompt, prompt_neg, model, size, out, last_frame_out, preview;
+  std::string latent_out;
   std::vector<std::string> refs, options;
   int width = 0, height = 0, frames = 0;
   std::optional<double> seconds;
@@ -113,6 +114,8 @@ struct OwnedOutput {
   }
 };
 OwnedOutput copy_output(const tela_outputs& out);
+void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
+                         const std::filesystem::path& dst, std::string_view metadata_json = {});
 
 struct ScopedTempFiles {
   std::vector<std::filesystem::path> paths;

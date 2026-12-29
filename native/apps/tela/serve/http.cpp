@@ -219,6 +219,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
   const fs::path out_path = parse::path_from_utf8(job.out);
   const bool is_image_out = is_image_output_ext(out_path);
+  const bool save_latent = !job.latent_out.empty();
   const std::string req_model = !job.model.empty() ? job.model : find_option_value(job.options, "checkpoint");
   const std::string job_up = find_option_value(job.options, "upscaler");
   const std::string job_up_low = ascii_lower(job_up);
@@ -264,7 +265,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
 
   const bool has_single_video_guide = refs.guides.size() == 1 && refs.sheets.empty() && refs.audios.empty();
   const bool pre_stream_source =
-      pre_spec && pre_spec->supports_streaming_source && !is_image_out && has_single_video_guide;
+      pre_spec && pre_spec->supports_streaming_source && !is_image_out && !save_latent && has_single_video_guide;
   RefBundle eager_refs = refs;
   if (pre_stream_source) eager_refs.guides.clear();
   const double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
@@ -315,8 +316,9 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     const engine::ModelSpec live_spec = engine::active_model_spec(st.engine);
     const std::optional<engine::ModelSpec> live_up_spec = engine::active_upscaler_spec(st.engine);
     const bool can_stream_source =
-        live_spec.supports_streaming_source && !is_image_out && has_single_video_guide;
+        live_spec.supports_streaming_source && !is_image_out && !save_latent && has_single_video_guide;
     const bool can_stream_sink =
+        !save_latent &&
         (live_up_spec ? live_up_spec->supports_streaming_sink : live_spec.supports_streaming_sink) &&
         !is_image_out && dub_source_video(eff).empty();
 
@@ -376,6 +378,10 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     if (ospec.fps > 0.f) fps = double(ospec.fps);
     if (streamed_output) owned.meta = out;
     else owned = copy_output(out);
+    if (save_latent) {
+      if (streamed_output) throw std::runtime_error("save_latent requires a non-streaming render");
+      write_latent_output(st.engine, out, ospec, parse::path_from_utf8(job.latent_out));
+    }
   }
   const auto io0 = Clock::now();
   if (!streamed_output) {

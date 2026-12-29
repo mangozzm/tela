@@ -49,6 +49,7 @@ namespace {
 namespace fs = std::filesystem;
 using serve_detail::ArtifactFile;
 using serve_detail::Clock;
+using serve_detail::LatentLookupStatus;
 using serve_detail::VideoRecord;
 using serve_detail::openai_error;
 using serve_detail::send_json;
@@ -101,6 +102,19 @@ std::string option_key(std::string_view key) {
   std::string out = ascii_lower(key);
   std::replace(out.begin(), out.end(), '_', '-');
   return out;
+}
+
+bool parse_bool_text(std::string_view param, std::string_view raw) {
+  const std::string low = ascii_lower(parse::trim(raw));
+  if (low == "true" || low == "1" || low == "on" || low == "yes") return true;
+  if (low == "false" || low == "0" || low == "off" || low == "no" || low.empty()) return false;
+  throw BadRequest("'" + std::string(param) + "' must be a boolean", std::string(param));
+}
+
+bool parse_bool_json(std::string_view param, const nlohmann::json& value) {
+  if (value.is_boolean()) return value.get<bool>();
+  if (value.is_string()) return parse_bool_text(param, value.get_ref<const std::string&>());
+  throw BadRequest("'" + std::string(param) + "' must be a boolean", std::string(param));
 }
 
 int read_json_int_in_range(const nlohmann::json& v, const char* param, int lo, int hi) {
@@ -935,6 +949,7 @@ struct ParsedVideoRequest {
   std::vector<ShotEntry> shots;
   bool has_preview = false;
   bool standalone_up = false;
+  bool save_latent = false;
 };
 
 void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& req, const MediaResolver& resolver,
@@ -958,6 +973,8 @@ void parse_video_multipart(serve_detail::ServerCore& s, const httplib::Request& 
       else if (low == "false" || low == "0") spec.preview = "off";
       else spec.preview = validate_http_preview(field.content);
       out.has_preview = true;
+    } else if (norm == "save_latent") {
+      out.save_latent = parse_bool_text(k, field.content);
     } else if (norm == "size") out.size_val = field.content;
     else if (norm == "width") out.width_val = field.content;
     else if (norm == "height") out.height_val = field.content;
@@ -1004,6 +1021,10 @@ void parse_video_json(serve_detail::ServerCore& s, const httplib::Request& req, 
                       std::string_view fallback_model, RenderSpec& spec, ParsedVideoRequest& out) {
   nlohmann::json j = parse_json_object(req.body);
   resolve_json_model(s, j, fallback_model, spec.model, out.family, out.mspec);
+  if (j.contains("save_latent") && !j["save_latent"].is_null()) {
+    out.save_latent = parse_bool_json("save_latent", j["save_latent"]);
+    j.erase("save_latent");
+  }
   if (j.contains("input_reference") && !j["input_reference"].is_null()) {
     const auto& ir = j["input_reference"];
     if (ir.is_string()) {
@@ -1092,6 +1113,35 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   if (rec->spec.frames == 0 && rec->spec.seconds)
     rec->spec.frames = std::max(1, int(std::nearbyint(*rec->spec.seconds * fps)));
   validate_spec_geometry(rec->spec);
+  if (parsed.save_latent) {
+    if (!parsed.shots.empty())
+      throw BadRequest("'save_latent' cannot be combined with shots (a storyboard has multiple first-stage latents)",
+                       "save_latent", 400, "invalid_value");
+    if (!dub_source_video(rec->spec.options).empty())
+      throw BadRequest("'save_latent' cannot be combined with --dub; it exports a generated single-pass draft latent",
+                       "save_latent", 400, "invalid_value");
+    const std::string up = find_option_value(rec->spec.options, "upscaler");
+    const std::string up_low = ascii_lower(up);
+    if (parsed.standalone_up || (!up.empty() && up_low != "off" && up_low != "none"))
+      throw BadRequest("'save_latent' cannot be combined with pixel upscaling; it exports the first-stage H3 video latent",
+                       "save_latent", 400, "invalid_value");
+    const auto option_active = [&](std::string_view key) {
+      const std::string value = ascii_lower(parse::trim(find_option_value(rec->spec.options, key)));
+      return !value.empty() && value != "off" && value != "none" && value != "false" && value != "0";
+    };
+    if (option_active("latent-upscaler"))
+      throw BadRequest("'save_latent' cannot be combined with latent-upscaler; it exports the single-pass draft latent, "
+                       "so run the refine pass separately without save_latent",
+                       "save_latent", 400, "invalid_value");
+    if (option_active("resume-step"))
+      throw BadRequest("'save_latent' cannot be combined with resume-step; it exports a completed first-pass draft latent",
+                       "save_latent", 400, "invalid_value");
+    if (option_active("canvas") && option_active("mask"))
+      throw BadRequest("'save_latent' cannot be combined with a masked canvas; a full two-stage refine re-locks those "
+                       "canvas pixels at the target resolution, which a latent-only refine from the exported draft cannot "
+                       "reproduce",
+                       "save_latent", 400, "invalid_value");
+  }
   preflight_validate_spec(rec->spec, parsed.family, parsed.mspec);
   if (!parsed.shots.empty()) {
     if (!remix_from.empty()) throw BadRequest("shots cannot be combined with remix", "shots");
@@ -1124,6 +1174,11 @@ void handle_video_create(serve_detail::ServerCore& s, const httplib::Request& re
   rec->created_at = s.now_unix();
   rec->output_path = s.work_dir / (rec->id + ".mp4");
   rec->spec.out = parse::utf8_from_path(rec->output_path);
+  if (parsed.save_latent) {
+    rec->latent_requested = true;
+    rec->latent_path = s.work_dir / (rec->id + ".latent.safetensors");
+    rec->spec.latent_out = parse::utf8_from_path(rec->latent_path);
+  }
 
   const auto reply = s.enqueue_video(rec);
   if (!reply) {
@@ -1189,6 +1244,7 @@ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s
       p == "/v1/refmods" || single_segment_suffix(p, "/v1/models/") ||
       single_segment_between(p, "/v1/images/", "/content") ||
       single_segment_between(p, "/v1/videos/", "/content") ||
+      single_segment_between(p, "/v1/videos/", "/latent") ||
       single_segment_between(p, "/v1/videos/", "/preview") ||
       single_segment_between(p, "/v1/videos/", "/events"))
     return "GET";
@@ -1268,6 +1324,33 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, 
         send_json(res, 400, openai_error(400, "video job failed; no content available", "id", "video_failed"));
         break;
       case serve_detail::ArtifactLookup::Status::not_ready:
+        res.set_header("x-should-retry", "false");
+        send_json(res, 409, openai_error(409, "video job is not completed yet", "id"));
+        break;
+    }
+    return;
+  }
+  if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/latent")) {
+    const std::string id(*id_sv);
+    auto lookup = s.get_video_latent(id);
+    switch (lookup.status) {
+      case LatentLookupStatus::ok:
+        stream_artifact(res, std::move(lookup.file), "application/x-safetensors", id + ".latent.safetensors");
+        break;
+      case LatentLookupStatus::not_found:
+        send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
+        break;
+      case LatentLookupStatus::not_requested:
+        send_json(res, 404,
+                  openai_error(404, "video job did not request save_latent: " + id, "id", "latent_not_requested"));
+        break;
+      case LatentLookupStatus::failed:
+        send_json(res, 400, openai_error(400, "video job failed; no latent available", "id", "video_failed"));
+        break;
+      case LatentLookupStatus::unavailable:
+        send_json(res, 404, openai_error(404, "video job has no latent available: " + id, "id", "latent_unavailable"));
+        break;
+      case LatentLookupStatus::not_ready:
         res.set_header("x-should-retry", "false");
         send_json(res, 409, openai_error(409, "video job is not completed yet", "id"));
         break;

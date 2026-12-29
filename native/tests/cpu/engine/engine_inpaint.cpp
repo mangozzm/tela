@@ -178,6 +178,16 @@ void test_latent_canvas_rejections() {
   values.back() = -0.5f;
   write_canvas_fixture(opts.canvas, Dtype::f32, valid, values);
   prepare();
+  {
+    const auto bytes = std::as_bytes(std::span(values));
+    const std::pair<std::string, TensorView> tensor{"video", {Dtype::f32, valid, bytes.data(), bytes.size()}};
+    const std::vector<std::pair<std::string, std::string>> bad_meta = {{"format", "foreign_latent_format"}};
+    write_safetensors(opts.canvas, std::span(&tensor, 1), bad_meta);
+    rejects("unsupported latent format");
+    const std::vector<std::pair<std::string, std::string>> ok_meta = {{"format", "tela_av_latent_v1"}};
+    write_safetensors(opts.canvas, std::span(&tensor, 1), ok_meta);
+    prepare();
+  }
   opts.has_explicit_megapixels = true;
   rejects("32x32");
   opts.has_explicit_megapixels = false;

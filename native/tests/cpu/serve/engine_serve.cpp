@@ -589,9 +589,11 @@ void test_openai_videos_contract() {
   bool entered = false;
   bool fail_next = false;
   std::vector<std::string> rendered_prompts;
+  std::atomic<bool> omit_latent_file{false};
 
   const std::string fake_mp4("\x00\x00\x00\x18" "ftypmp42\x00\x00\x00\x00mp42", 20);
   const std::string fake_png("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
+  const std::string fake_latent = "TELA_LATENT_V1_TEST_BYTES";
 
   cli::RenderBackend backend;
   backend.models_dir = tmp.dir / "models";
@@ -616,6 +618,8 @@ void test_openai_videos_contract() {
       gate_cv.wait(lk, [&] { return !hold; });
     }
     check::write_text(spec.out, fake_mp4);
+    if (!spec.latent_out.empty() && !omit_latent_file.load(std::memory_order_relaxed))
+      check::write_text(spec.latent_out, fake_latent);
     return cli::RenderResult{spec.out, 3.0, 2.0, 0.2, 0.1, 0.0, 1.5, 0.3, 0.1, false,
                              spec.frames > 0 ? spec.frames : 96, spec.width > 0 ? spec.width : 720,
                              spec.height > 0 ? spec.height : 1280, 0, 0};
@@ -672,6 +676,11 @@ void test_openai_videos_contract() {
   const auto bad_var = cli_http.Get("/v1/videos/" + id1 + "/content?variant=thumbnail");
   require(bad_var && bad_var->status == 400, "unsupported ?variant= returns 400");
 
+  const auto no_lat = cli_http.Get("/v1/videos/" + id1 + "/latent");
+  require(no_lat && no_lat->status == 404 &&
+              nlohmann::json::parse(no_lat->body)["error"]["code"] == "latent_not_requested",
+          "GET /latent on a job without save_latent returns latent_not_requested");
+
   {
     std::lock_guard<std::mutex> lk(gate_mu);
     fail_next = true;
@@ -698,6 +707,113 @@ void test_openai_videos_contract() {
   const auto p2j = nlohmann::json::parse(page2->body);
   require(p2j["data"].size() == 1 && p2j["has_more"] == false && p2j["first_id"] == id1,
           "page 2 after cursor returns remaining item");
+
+  const auto r_lat =
+      cli_http.Post("/v1/videos", R"({"prompt":"lat","frames":4,"save_latent":true})", "application/json");
+  require(r_lat && r_lat->status == 202, "POST /v1/videos with save_latent returns 202");
+  const auto j_lat = nlohmann::json::parse(r_lat->body);
+  require(j_lat["latent_requested"] == true && j_lat["latent_available"] == false && j_lat["latent_bytes"] == 0,
+          "queued latent job reports latent_requested without latent_available");
+  const std::string id_lat = j_lat["id"].get<std::string>();
+  const nlohmann::json done_lat = wait_video_status(cli_http, id_lat, "completed");
+  require(done_lat["latent_requested"] == true && done_lat["latent_available"] == true &&
+              done_lat["latent_bytes"] == fake_latent.size(),
+          "completed latent job reports latent_available and latent_bytes");
+  const auto lat = cli_http.Get("/v1/videos/" + id_lat + "/latent");
+  require(lat && lat->status == 200 && lat->body == fake_latent &&
+              lat->get_header_value("content-type").find("application/x-safetensors") != std::string::npos,
+          "GET /v1/videos/{id}/latent streams exact latent bytes with safetensors content type");
+  const auto bad_save_latent =
+      cli_http.Post("/v1/videos", R"({"prompt":"bad-latent","save_latent":"maybe"})", "application/json");
+  require(bad_save_latent && bad_save_latent->status == 400 &&
+              nlohmann::json::parse(bad_save_latent->body)["error"]["param"] == "save_latent",
+          "non-boolean save_latent returns 400 param=save_latent");
+  const auto false_save_latent =
+      cli_http.Post("/v1/videos", R"({"prompt":"no-latent","frames":4,"save_latent":false})", "application/json");
+  require(false_save_latent && false_save_latent->status == 202 &&
+              nlohmann::json::parse(false_save_latent->body)["latent_requested"] == false,
+          "save_latent=false leaves latent export off");
+  const std::string id_false_lat = nlohmann::json::parse(false_save_latent->body)["id"].get<std::string>();
+  require(wait_video_status(cli_http, id_false_lat, "completed")["status"] == "completed",
+          "save_latent=false job completes normally");
+  const auto no_lat_false = cli_http.Get("/v1/videos/" + id_false_lat + "/latent");
+  require(no_lat_false && no_lat_false->status == 404 &&
+              nlohmann::json::parse(no_lat_false->body)["error"]["code"] == "latent_not_requested",
+          "GET /latent on save_latent=false job returns latent_not_requested");
+  require(cli_http.Delete("/v1/videos/" + id_false_lat)->status == 200, "cleanup save_latent=false job");
+  const auto bad_latent_refine = cli_http.Post(
+      "/v1/videos", R"({"prompt":"latent-refine","frames":4,"latent_upscaler":"none:denoise=0.5","save_latent":true})",
+      "application/json");
+  require(bad_latent_refine && bad_latent_refine->status == 400 &&
+              nlohmann::json::parse(bad_latent_refine->body)["error"]["param"] == "save_latent",
+          "save_latent combined with latent_upscaler returns 400 param=save_latent");
+  const auto bad_latent_resume =
+      cli_http.Post("/v1/videos", R"({"prompt":"latent-resume","options":["resume-step=1"],"save_latent":true})",
+                    "application/json");
+  require(bad_latent_resume && bad_latent_resume->status == 400 &&
+              nlohmann::json::parse(bad_latent_resume->body)["error"]["param"] == "save_latent",
+          "save_latent combined with resume-step returns 400 param=save_latent");
+  const auto bad_latent_shots =
+      cli_http.Post("/v1/videos", R"({"shots":[{"prompt":"a"}],"save_latent":true})", "application/json");
+  require(bad_latent_shots && bad_latent_shots->status == 400 &&
+              nlohmann::json::parse(bad_latent_shots->body)["error"]["param"] == "save_latent",
+          "save_latent combined with shots returns 400 param=save_latent");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    fail_next = true;
+  }
+  const auto r_fail_lat =
+      cli_http.Post("/v1/videos", R"({"prompt":"boom-latent","frames":4,"save_latent":true})", "application/json");
+  require(r_fail_lat && r_fail_lat->status == 202, "failing latent job queued");
+  const std::string id_fail_lat = nlohmann::json::parse(r_fail_lat->body)["id"].get<std::string>();
+  const nlohmann::json failed_lat = wait_video_status(cli_http, id_fail_lat, "failed");
+  require(failed_lat["status"] == "failed" && failed_lat["latent_requested"] == true &&
+              failed_lat["latent_available"] == false,
+          "failed latent job reports latent_requested without latent_available");
+  const auto fail_lat = cli_http.Get("/v1/videos/" + id_fail_lat + "/latent");
+  require(fail_lat && fail_lat->status == 400 && nlohmann::json::parse(fail_lat->body)["error"]["code"] == "video_failed",
+          "GET /latent on a failed latent job returns video_failed");
+  require(!fs::exists(tmp.dir / "work" / (id_fail_lat + ".latent.safetensors")),
+          "failed latent job leaves no latent file behind");
+
+  const auto del_lat = cli_http.Delete("/v1/videos/" + id_lat);
+  require(del_lat && del_lat->status == 200 && nlohmann::json::parse(del_lat->body)["deleted"] == true,
+          "DELETE completed latent job succeeds");
+  require(!fs::exists(tmp.dir / "work" / (id_lat + ".latent.safetensors")),
+          "DELETE removes the stored latent file");
+  const auto gone_lat = cli_http.Get("/v1/videos/" + id_lat + "/latent");
+  require(gone_lat && gone_lat->status == 404, "GET /latent after DELETE returns 404");
+
+  omit_latent_file.store(true, std::memory_order_relaxed);
+  const auto r_missing =
+      cli_http.Post("/v1/videos", R"({"prompt":"missing-latent","frames":4,"save_latent":true})", "application/json");
+  require(r_missing && r_missing->status == 202, "save_latent job without written latent is queued");
+  const std::string id_missing = nlohmann::json::parse(r_missing->body)["id"].get<std::string>();
+  const nlohmann::json missing_j = wait_video_status(cli_http, id_missing, "failed");
+  require(missing_j["status"] == "failed" && missing_j["latent_requested"] == true &&
+              missing_j["latent_available"] == false,
+          "save_latent job fails when the backend does not write a latent file");
+  omit_latent_file.store(false, std::memory_order_relaxed);
+  require(!fs::exists(tmp.dir / "work" / (id_missing + ".latent.safetensors")),
+          "missing latent failure leaves no latent file behind");
+
+  const std::string lb = "----TelaLatent";
+  const std::string mp_lat =
+      "--" + lb + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmultipart latent\r\n--" + lb +
+      "\r\nContent-Disposition: form-data; name=\"frames\"\r\n\r\n4\r\n--" + lb +
+      "\r\nContent-Disposition: form-data; name=\"save_latent\"\r\n\r\ntrue\r\n--" + lb + "--\r\n";
+  const auto r_mlat = cli_http.Post("/v1/videos", mp_lat, "multipart/form-data; boundary=" + lb);
+  require(r_mlat && r_mlat->status == 202, "multipart POST /v1/videos with save_latent returns 202");
+  const auto j_mlat = nlohmann::json::parse(r_mlat->body);
+  require(j_mlat["latent_requested"] == true, "multipart save_latent sets latent_requested");
+  const std::string id_mlat = j_mlat["id"].get<std::string>();
+  const nlohmann::json done_mlat = wait_video_status(cli_http, id_mlat, "completed");
+  require(done_mlat["latent_available"] == true && done_mlat["latent_bytes"] == fake_latent.size(),
+          "multipart latent job completes with an available latent");
+  const auto mlat = cli_http.Get("/v1/videos/" + id_mlat + "/latent");
+  require(mlat && mlat->status == 200 && mlat->body == fake_latent,
+          "GET /latent on multipart save_latent job returns exact bytes");
 
   {
     std::lock_guard<std::mutex> lk(gate_mu);

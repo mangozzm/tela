@@ -217,6 +217,16 @@ void test_corrupt_and_invalid_inputs(const fs::path& dir) {
   };
   write_safetensors(p, inf_ts);
   expect_err("non-finite");
+
+  write_raw_tensor(p, "video", Dtype::f32, {model::latent_channels, 2, 2, 2}, ok_vid, {{"format", "foreign_format"}});
+  expect_err("unsupported latent format");
+
+  write_raw_tensor(p, "video", Dtype::f32, {model::latent_channels, 2, 2, 2}, ok_vid, {{"format", ""}});
+  check::require(check::error_of([&] { (void)av::read(p, "bad"); }).empty(),
+                 "empty format metadata remains compatible");
+  write_raw_tensor(p, "video", Dtype::f32, {model::latent_channels, 2, 2, 2}, ok_vid);
+  check::require(check::error_of([&] { (void)av::read(p, "bad"); }).empty(),
+                 "legacy latent without format metadata remains compatible");
 }
 
 void test_slice_semantics() {
@@ -789,6 +799,58 @@ void test_latent_extend_pipeline_cpu(const fs::path& dir) {
   }
 }
 
+void test_latent_refine_pipeline_cpu(const fs::path& dir) {
+  const av::Data draft = make_synthetic_latent(17, 4, 4, true, 0.3f, 0.02f);
+  const fs::path canvas_path = dir / "draft_latent.safetensors";
+  av::write(canvas_path, draft, "h3");
+  const std::string canvas_arg = "canvas=" + parse::utf8_from_path(canvas_path);
+
+  model::Model model;
+  model.weights.has_audio = true;
+
+  const auto resolve = [&](const std::vector<std::string_view>& pairs) {
+    model::Options prepared = model::parse(pairs);
+    if (prepared.pack.knots.empty()) prepared.pack.knots = {1.f, 0.5f, 0.f};
+    models::h3::RenderState st;
+    st.eff.prompt = "draft refine";
+    models::h3::resolve_inputs(prepared, model, st);
+    return st;
+  };
+
+  {
+    const std::vector<std::string_view> pairs = {canvas_arg, "latent-upscaler=none:denoise=0.4", "steps=4"};
+    const models::h3::RenderState st = resolve(pairs);
+    check::require(st.canvas.active && st.geometry.width == 64 && st.geometry.height == 64 &&
+                       st.geometry.frames == draft.info.frames,
+                   "latent refine canvas inherits geometry from the draft latent");
+    check::require(st.two_stage.active && st.two_stage.skip_stage1_dit && st.two_stage.target_width == 64 &&
+                       st.two_stage.target_height == 64,
+                   "same-size none refine schedules latent refine with skip_stage1_dit");
+    check::require(!st.canvas.encoded.audio_latent.empty() && st.canvas.encoded.audio_t == draft.info.audio_t &&
+                       models::h3::carry_standalone_canvas_audio(st.two_stage.skip_stage1_dit,
+                                                                 !st.canvas.encoded.audio_latent.empty(),
+                                                                 st.eff_pack.audio_mode, st.eff_pack.audio_window),
+                   "latent refine inherits draft audio latent when audio mode is not overridden");
+  }
+
+  {
+    const std::vector<std::string_view> pairs = {canvas_arg, "latent-upscaler=up.safetensors:x2:denoise=0.4", "steps=4"};
+    const models::h3::RenderState st = resolve(pairs);
+    check::require(st.two_stage.active && st.two_stage.skip_stage1_dit && st.two_stage.target_width == 128 &&
+                       st.two_stage.target_height == 128,
+                   "x2 refine on a latent canvas skips stage-1 DiT and targets the upscaled size");
+  }
+
+  {
+    const std::vector<std::string_view> pairs = {canvas_arg, "latent-upscaler=up.safetensors:2+2", "steps=4"};
+    const model::Options opts = model::parse(pairs);
+    models::h3::RenderState st;
+    st.eff.prompt = "split";
+    check::require(!check::error_of([&] { models::h3::resolve_inputs(opts, model, st); }).empty(),
+                   "split two-stage latent-upscaler still rejects a latent canvas");
+  }
+}
+
 void test_video_tail_read_clip(const fs::path& dir) {
   if (!engine::find_media_tool("ffmpeg") || !engine::find_media_tool("ffprobe")) return;
   constexpr int w = 64, h = 64, frames = 22, rate = 32000;
@@ -849,6 +911,7 @@ int main() {
     test_extend_options_and_upload_policy(tmp.dir);
     test_decode_cli_and_cpu_roundtrip(tmp.dir);
     test_latent_extend_pipeline_cpu(tmp.dir);
+    test_latent_refine_pipeline_cpu(tmp.dir);
     test_video_tail_read_clip(tmp.dir);
   });
 }

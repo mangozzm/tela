@@ -18,13 +18,14 @@
 | `GET /v1/images/{id}/content` | sync | Stream generated `image/png`, `image/jpeg`, or `image/webp` artifact for `response_format: "url"` |
 | `POST /v1/images/edits` | sync | Reference-conditioned edit or masked inpaint (multipart or JSON) |
 | `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
-| `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); returns `{"id":"vid_...","status":"queued",...}` |
+| `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); returns `{"id":"vid_...","status":"queued",...}`. Add `"save_latent": true` (or multipart `save_latent=true`) to export the completed single-pass H3 draft latent; job JSON reports `latent_requested`, `latent_available`, `latent_bytes` |
 | `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional overrides); attaches source MP4 and sets `remixed_from_video_id` |
-| `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`, `preview_available`) |
+| `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`, `preview_available`, plus latent fields) |
 | `GET /v1/videos/{id}/preview` | sync | Fetch latest live preview `image/png` while `in_progress` (`404` before first frame or after finish) |
 | `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
 | `GET /v1/videos/{id}/content` | sync | Download completed `video/mp4` |
-| `DELETE /v1/videos/{id}` | sync | Delete job entry and temporary `.mp4` |
+| `GET /v1/videos/{id}/latent` | sync | Download a `save_latent` draft (`application/x-safetensors`; usable as `canvas` for latent-upscaler refine; `404 latent_not_requested` / `latent_unavailable`, `400 video_failed`, `409` while running) |
+| `DELETE /v1/videos/{id}` | sync | Delete job entry and temporary `.mp4` / latent |
 | `POST /render` *(deprecated)* | sync | Legacy shim disabled by default (`404`); requires `--allow-legacy-render` to enable |
 
 ## Exact CLI & HTTP recipes

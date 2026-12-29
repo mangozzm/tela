@@ -25,6 +25,7 @@ using serve_detail::ArtifactLookup;
 using serve_detail::Clock;
 using serve_detail::DeleteResult;
 using serve_detail::ImageArtifact;
+using serve_detail::LatentLookupStatus;
 using serve_detail::PreviewLookup;
 using serve_detail::RemixSource;
 using serve_detail::ServerCore;
@@ -86,6 +87,9 @@ nlohmann::json format_video_job(const VideoRecord& rec, Clock::time_point now_tp
   if (!rec.shots.empty()) j["shots_count"] = rec.shots.size();
   j["preview_available"] = (rec.preview.png != nullptr);
   if (rec.preview.png) j["preview_seq"] = rec.preview.seq;
+  j["latent_requested"] = rec.latent_requested;
+  j["latent_available"] = rec.latent_artifact != nullptr;
+  j["latent_bytes"] = rec.latent_artifact ? rec.latent_artifact->bytes : 0;
   if (rec.result) {
     j["width"] = rec.result->width, j["height"] = rec.result->height;
     j["tela"] = {{"wall_ms", rec.result->wall_ms}, {"dit_ms", rec.result->dit_ms}, {"encode_ms", rec.result->encode_ms},
@@ -120,7 +124,10 @@ void reap_expired_locked(ServerCore& core) {
     const std::uint64_t cap = static_cast<std::uint64_t>(core.backend.max_work_mb) << 20;
     auto total_bytes = [&] {
       std::uint64_t sum = 0;
-      for (const auto& [_, rec] : core.jobs) if (rec->artifact) sum += rec->artifact->bytes;
+      for (const auto& [_, rec] : core.jobs) {
+        if (rec->artifact) sum += rec->artifact->bytes;
+        if (rec->latent_artifact) sum += rec->latent_artifact->bytes;
+      }
       return sum;
     };
     while (total_bytes() > cap && evict_one_finished_locked(core)) {}
@@ -256,6 +263,19 @@ ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& i
   if (it->second->status != VideoJobStatus::completed || !it->second->artifact)
     return {ArtifactLookup::Status::not_ready, nullptr};
   return {ArtifactLookup::Status::ok, it->second->artifact};
+}
+
+serve_detail::LatentLookup serve_detail::ServerCore::get_video_latent(const std::string& id) {
+  std::lock_guard<std::mutex> lk(jobs_mu);
+  reap_expired_locked(*this);
+  const auto it = jobs.find(id);
+  if (it == jobs.end()) return {LatentLookupStatus::not_found, nullptr};
+  const VideoRecord& rec = *it->second;
+  if (!rec.latent_requested) return {LatentLookupStatus::not_requested, nullptr};
+  if (rec.status == VideoJobStatus::failed) return {LatentLookupStatus::failed, nullptr};
+  if (rec.status != VideoJobStatus::completed) return {LatentLookupStatus::not_ready, nullptr};
+  if (!rec.latent_artifact) return {LatentLookupStatus::unavailable, nullptr};
+  return {LatentLookupStatus::ok, rec.latent_artifact};
 }
 
 PreviewLookup serve_detail::ServerCore::get_video_preview(const std::string& id) {
@@ -489,7 +509,8 @@ void serve_detail::ServerCore::run_video_worker() {
       }
       events_cv.notify_all();
     };
-    auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art, std::optional<std::string> err) {
+    auto finish = [&](std::optional<RenderResult> res, std::shared_ptr<ArtifactFile> art,
+                      std::shared_ptr<ArtifactFile> latent_art, std::optional<std::string> err) {
       bool remove_output = false;
       {
         std::lock_guard<std::mutex> lk(jobs_mu);
@@ -500,14 +521,18 @@ void serve_detail::ServerCore::run_video_worker() {
           rec->error = err ? std::move(*err) : std::string("cancelled");
           remove_output = true;
         } else {
-          rec->artifact = std::move(art), rec->result = std::move(res);
+          rec->artifact = std::move(art), rec->latent_artifact = std::move(latent_art), rec->result = std::move(res);
           rec->status = VideoJobStatus::completed, rec->progress = 100;
           rec->completed_at = now;
         }
         if (backend.job_ttl_s > 0) rec->expires_at = now + backend.job_ttl_s;
         rec->ended_tp = steady_now(), rec->has_ended = true, ++rec->version;
       }
-      if (remove_output) { std::error_code ec; fs::remove(rec->output_path, ec); }
+      if (remove_output) {
+        std::error_code ec;
+        fs::remove(rec->output_path, ec);
+        if (!rec->latent_path.empty()) fs::remove(rec->latent_path, ec);
+      }
       events_cv.notify_all();
     };
     auto log_job_error = [&](std::string_view job_id, std::string_view msg) {
@@ -564,13 +589,21 @@ void serve_detail::ServerCore::run_video_worker() {
       renders.fetch_add(1, std::memory_order_relaxed);
       std::error_code sz_ec;
       const std::uint64_t sz = fs::file_size(rec->output_path, sz_ec);
-      finish(std::move(res), std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz), std::nullopt);
+      std::shared_ptr<ArtifactFile> latent_art;
+      if (rec->latent_requested) {
+        std::error_code lz_ec;
+        const std::uint64_t lsz = fs::file_size(rec->latent_path, lz_ec);
+        if (lz_ec || lsz == 0) throw std::runtime_error("save_latent requested but no latent file was written");
+        latent_art = std::make_shared<ArtifactFile>(rec->latent_path, lsz);
+      }
+      finish(std::move(res), std::make_shared<ArtifactFile>(rec->output_path, sz_ec ? 0ull : sz),
+             std::move(latent_art), std::nullopt);
     } catch (const std::exception& e) {
       log_job_error(rec->id, e.what());
-      finish(std::nullopt, nullptr, e.what());
+      finish(std::nullopt, nullptr, nullptr, e.what());
     } catch (...) {
       log_job_error(rec->id, "unknown render error");
-      finish(std::nullopt, nullptr, std::string("unknown render error"));
+      finish(std::nullopt, nullptr, nullptr, std::string("unknown render error"));
     }
     rec->temp_inputs.clear();
   }

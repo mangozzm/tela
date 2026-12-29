@@ -56,6 +56,11 @@ struct ArtifactLookup {
   enum class Status : std::uint8_t { ok, not_found, not_ready, failed } status = Status::not_found;
   std::shared_ptr<ArtifactFile> file;
 };
+enum class LatentLookupStatus : std::uint8_t { ok, not_found, not_ready, failed, not_requested, unavailable };
+struct LatentLookup {
+  LatentLookupStatus status = LatentLookupStatus::not_found;
+  std::shared_ptr<ArtifactFile> file;
+};
 struct PreviewLookup {
   enum class Status : std::uint8_t { ok, not_found, not_ready, finished } status = Status::not_found;
   PreviewFrame frame;
@@ -84,9 +89,12 @@ struct VideoRecord {
   const engine::Family* family = nullptr;
   std::optional<RenderResult> result;
   std::shared_ptr<ArtifactFile> artifact;
+  bool latent_requested = false;
+  std::shared_ptr<ArtifactFile> latent_artifact;
   PreviewFrame preview;
   std::uint64_t preview_seq = 0;
   std::filesystem::path output_path;
+  std::filesystem::path latent_path;
   ScopedTempFiles temp_inputs;
 };
 
@@ -179,6 +187,7 @@ struct ServerCore {
   std::vector<nlohmann::json> list_videos(bool asc);
   std::optional<nlohmann::json> get_video_json(const std::string& id);
   ArtifactLookup get_video_artifact(const std::string& id);
+  LatentLookup get_video_latent(const std::string& id);
   PreviewLookup get_video_preview(const std::string& id);
   RemixSource get_video_remix_source(const std::string& id);
   DeleteResult delete_video(const std::string& id);

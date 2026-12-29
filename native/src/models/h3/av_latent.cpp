@@ -173,6 +173,9 @@ bool is_path(const std::filesystem::path& path) {
 }
 
 Info probe(const Safetensors& st, std::string_view tag) {
+  if (const auto& meta = st.metadata(); meta.contains("format") && !meta.at("format").empty() &&
+                                         meta.at("format") != "tela_av_latent_v1")
+    fail(tag, std::format("unsupported latent format '{}' (expected 'tela_av_latent_v1')", meta.at("format")));
   if (!st.has("video")) fail(tag, "missing 'video' tensor");
   const TensorView& vinfo = st.at("video");
   if (!is_float_dtype(vinfo.dtype)) fail(tag, "needs F32, F16 or BF16 'video' values");

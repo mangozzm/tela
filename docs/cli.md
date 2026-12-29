@@ -349,6 +349,13 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --canvas pass1.safetensors --denoise 0.35 --sampler euler --steps 4 --seed 43 \
   --audio generate -o pass2.mp4
 
+# 13b. Refine a saved draft latent without rerunning stage 1 (same seed as pass 1; omit --size/--frames/--audio)
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
+  --canvas pass1.safetensors --seed 42 \
+  --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.5:steps=4:sampler=euler:size=1920x1088 \
+  --prompt @swap_prompt.txt -o pass2_hires.mp4
+
 # 14. Composable Guidance (--guidance) & Skip-Layer Guidance (--slg) on Base H3 (--cfg > 1.0 requires --prompt-neg)
 tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --spark on --lora none \
@@ -408,7 +415,7 @@ Pass `--canvas <image|video|latents.safetensors>` to edit an existing still or v
 - **`--mask` contract:** Black-and-white or grayscale PNG/MP4 read via RGB luminance (`0.299 R + 0.587 G + 0.114 B`, ignores alpha): white (`255`) edits, black (`0`) locks untouched (`> 41–43 dB` PSNR on H.264 video, pixel-exact outside feather on stills), gray (`1..254`) blends softly and activates `--diff-diffusion auto`. Modifiers apply in fixed order `:invert` (`:inv`) → `:grow=<px>` → `:feather=<px>`.
 - **`--denoise <0..1>`:** Denoising strength (default `1.0`). Values `0.55–0.75` preserve more underlying canvas structure.
 - **`--facefix`:** Crops the union bounding box of active mask pixels across frames with padding, renders at high detail (`--size` or floored to `0.26 MP`, `3–7×` faster DiT), and feathers back onto `--canvas`.
-- **Latent canvas (`--canvas <latents>.safetensors`):** Skips Video VAE encode; the file's geometry and frame count are authoritative. Produced by `--decode=off -o pass1.safetensors` (or `--stop-after-step <k> -o pass1.safetensors`, which also stores `audio_state` for `--resume-step <k>`). Constraints: same model family, no `--mask`/`--facefix`/`--megapixels`, and any explicit `--size`/`--frames` must match the latent exactly.
+- **Latent canvas (`--canvas <latents>.safetensors`):** Skips Video VAE encode; the file's geometry and frame count are authoritative. Produced by `--decode=off -o pass1.safetensors` (or `--stop-after-step <k> -o pass1.safetensors`, which also stores `audio_state` for `--resume-step <k>`), or downloaded from `GET /v1/videos/{id}/latent` after a `POST /v1/videos` job created with `"save_latent": true` (same `tela_av_latent_v1` payload: `video`, `audio`, `audio_state`). A complete latent canvas can drive `--latent-upscaler <checkpoint>:denoise=<d>...` (or same-size `none:denoise=<d>`) refine directly: stage 1 is skipped, the checkpoint (or `none:` same-size path) lifts the draft to the high-res target, and stage 2 samples the denoise tail; audio is inherited from the draft unless explicitly overridden. Constraints: same model family, no `--mask`/`--facefix`/`--megapixels`, and any explicit `--size`/`--frames` must match the latent exactly; split and upscale-only modes still reject latent canvases, and metadata `format` must be `tela_av_latent_v1` when present.
 
 ### Structure Control (`--controlnet`, `--control`)
 
@@ -531,13 +538,14 @@ tela render \
 | `GET /v1/images/{id}/content` | sync | Stream a `response_format: "url"` image artifact (`image/png`, `image/jpeg`, or `image/webp`) |
 | `POST /v1/images/edits` | sync | Multipart or JSON (`image`/`ref` upload or data URI) reference-conditioned edit or masked inpaint (`n` `1..10`, `output_compression` `0..100`, structured refs, `mask`/`inpaint_mask` + `mask_invert`/`mask_grow`/`mask_feather` `0..256`) |
 | `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
-| `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); accepts `input_reference`, structured `refs[]`, multi-shot `"shots": [...]`, `"preview": true\|false\|"auto"\|"on"\|"off"\|"linear"\|"vae"` (with optional `:fps=<N>`), and `mask`/`inpaint_mask` + modifiers |
+| `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); accepts `input_reference`, structured `refs[]`, multi-shot `"shots": [...]`, `"preview": true\|false\|"auto"\|"on"\|"off"\|"linear"\|"vae"` (with optional `:fps=<N>`), `mask`/`inpaint_mask` + modifiers, and `"save_latent": true` (single-pass first-stage H3 draft; incompatible with `shots`, `dub`, pixel upscaling, `latent-upscaler`, `resume-step`, and a masked canvas) |
 | `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional overrides); attaches source MP4 and sets `remixed_from_video_id` |
-| `GET /v1/videos/{id}` | sync | Poll job `status`, `progress` (`0..100`), `preview_available`, `prompt`, `elapsed_s`, and `error` (`openai-poll-after-ms: 1000` while active) |
+| `GET /v1/videos/{id}` | sync | Poll job `status`, `progress` (`0..100`), `preview_available`, `prompt`, `elapsed_s`, `latent_requested`, `latent_available`, `latent_bytes`, and `error` (`openai-poll-after-ms: 1000` while active) |
 | `GET /v1/videos/{id}/preview` | sync | Latest live preview PNG while `in_progress` (`404` before first frame or after finish) |
 | `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
 | `GET /v1/videos/{id}/content` | sync | Stream completed `video/mp4` (`400 video_failed` if failed, `409` while running) |
-| `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 |
+| `GET /v1/videos/{id}/latent` | sync | Stream the draft `application/x-safetensors` latent exported by `save_latent` (`404 latent_not_requested` / `latent_unavailable`, `400 video_failed`, `409` while running) |
+| `DELETE /v1/videos/{id}` | sync | Remove a completed, failed, or queued video job and delete its temporary MP4 and latent |
 | `POST /render` *(deprecated)* | sync | Legacy shim disabled by default (`404`); pass `--allow-legacy-render` to re-enable (`Deprecation: true`) |
 
 ```bash
@@ -565,6 +573,17 @@ JOB_ID=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
   -d '{"prompt":"Combine <Picture 1>, <Video 1>, and <Video 2>","refs":["/abs/sheet.png:0.92mp","/abs/v1.mp4","/abs/v2.mp4:0.23mp"],"frames":73,"seed":1489}' | jq -r .id)
 curl -s "http://127.0.0.1:8765/v1/videos/$JOB_ID/content" -o out.mp4
 curl -s -X DELETE "http://127.0.0.1:8765/v1/videos/$JOB_ID"
+
+# Save the first-stage H3 latent with the job, download it, then run refine from that latent
+DRAFT_JOB=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"<Picture 1> walks through Milan","refs":["/abs/sheet.png:0.92mp"],"size":"960x544","frames":121,"seed":42,"save_latent":true}' | jq -r .id)
+# Poll GET /v1/videos/$DRAFT_JOB until status=completed and latent_available=true
+curl -s "http://127.0.0.1:8765/v1/videos/$DRAFT_JOB/latent" -o draft.safetensors
+REFINE_JOB=$(curl -s -X POST http://127.0.0.1:8765/v1/videos \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"<Picture 1> walks through Milan","refs":["/abs/sheet.png:0.92mp"],"seed":42,"canvas":"/abs/draft.safetensors","latent_upscaler":"minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.5:steps=4:sampler=euler:size=1920x1088"}' | jq -r .id)
+# Omit size/frames/seconds for the refine job: the latent geometry is authoritative. Reuse the same prompt/refs/LoRA/seed for an exact match to a full two-stage run.
 ```
 
 A thin zero-dependency ComfyUI custom node pack talking to `/v1/*` lives in [`comfyui/`](../comfyui/README.md).

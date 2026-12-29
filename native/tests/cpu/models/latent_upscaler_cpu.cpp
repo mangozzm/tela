@@ -210,10 +210,20 @@ void test_validation_guards_and_http_policy() {
   std::ofstream(lock_dir.dir / "m.mp4") << "x";
   const std::string lock_canvas = "canvas=" + (lock_dir.dir / "c.mp4").string();
   const std::string lock_mask = "mask=" + (lock_dir.dir / "m.mp4").string();
+  std::ofstream(lock_dir.dir / "latent.safetensors") << "x";
+  const std::string latent_canvas = "canvas=" + (lock_dir.dir / "latent.safetensors").string();
   check_ok({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_canvas, lock_mask},
            "lu split accepts media --canvas with --mask");
   check_ok({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", lock_canvas, lock_mask},
            "lu refine accepts media --canvas with --mask");
+  check_ok({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", latent_canvas},
+           "lu refine accepts a latent --canvas without --mask (skip first-stage)");
+  check_ok({"latent-upscaler=none:denoise=0.45:steps=2", latent_canvas},
+           "lu same-size none refine accepts a latent --canvas without --mask");
+  check_err({"latent-upscaler=up.safetensors:x2", latent_canvas}, "lu upscale_only + latent canvas");
+  check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", latent_canvas}, "lu split + latent canvas");
+  check_err({"latent-upscaler=up.safetensors:denoise=0.45", "steps=4", latent_canvas, lock_mask},
+            "lu refine + latent canvas + mask");
   check_err({"latent-upscaler=up.safetensors:x2", lock_canvas, lock_mask}, "lu upscale_only + canvas/mask");
   check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_canvas}, "lu split + canvas without mask");
   check_err({"latent-upscaler=up.safetensors:2+1", "steps=3", lock_mask}, "lu split + mask without canvas");

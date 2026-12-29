@@ -77,6 +77,7 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
   const std::string lu_up = "latent-upscaler=" + lu_path + ":x2";
   const std::string lu_split = "latent-upscaler=" + lu_path + ":2+1";
   const std::string lu_refine = "latent-upscaler=" + lu_path + ":x2:denoise=0.5";
+  const std::string lu_refine_same = "latent-upscaler=none:denoise=0.5:steps=2";
   const std::string lat_canvas = "canvas=" + touch(tmp.dir / "latent_canvas.safetensors");
 
   struct Case {
@@ -115,8 +116,11 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"latent-upscaler upscale_only + canvas+mask", {lu_up, canvas, mask}, "latent-upscaler"},
       {"latent-upscaler upscale_only + facefix", {lu_up, canvas, mask, "facefix=on"}, "latent-upscaler"},
       {"latent-upscaler split + canvas", {lu_split, canvas}, "latent-upscaler"},
+      {"latent-upscaler split + latent canvas", {lu_split, lat_canvas}, "latent-upscaler"},
       {"latent-upscaler split + latent canvas + mask", {lu_split, lat_canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler upscale_only + latent canvas", {lu_up, lat_canvas}, "latent-upscaler"},
       {"latent-upscaler refine + facefix", {lu_refine, canvas, mask, "facefix=on"}, "latent-upscaler"},
+      {"valid latent refine canvas", {lu_refine_same, lat_canvas}, ""},
       {"latent-upscaler split + controlnet", {lu_split, cn, cn_media}, "controlnet"},
       {"latent-upscaler refine + controlnet", {lu_refine, cn, cn_media}, "controlnet"},
       {"stop-after-step + dwd-adapter", {"stop-after-step=2", good_dwd}, "dwd-adapter"},
