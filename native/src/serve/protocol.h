@@ -1,19 +1,76 @@
 #pragma once
 
+#include "core/json.h"
 #include "core/os.h"
+#include "serve/jobs.h"
 #include "serve/transport.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace tela::serve {
 
 inline constexpr std::size_t k_stream_chunk_bytes = std::size_t{64} << 10;
+
+nlohmann::json parse_json_object(std::string_view raw,  // dead-wiring-ok: serve S3 API
+                                 std::size_t max_bytes = parse::k_default_max_json_bytes,
+                                 int max_depth = parse::k_default_max_json_depth);
+
+nlohmann::json openai_error_json(int status, std::string_view message,
+                                 std::optional<std::string_view> param = std::nullopt,
+                                 std::optional<std::string_view> code = std::nullopt);
+
+HttpResponse json_response(int status, const nlohmann::json& body,
+                           std::vector<std::pair<std::string, std::string>> headers = {});
+
+HttpResponse openai_error_response(int status, std::string_view message,  // dead-wiring-ok: serve S3 API
+                                   std::optional<std::string_view> param = std::nullopt,
+                                   std::optional<std::string_view> code = std::nullopt,
+                                   std::vector<std::pair<std::string, std::string>> headers = {});
+
+nlohmann::json format_video_job_json(const JobSnapshot& snap);
+std::string format_video_sse_event(const JobSnapshot& snap);
+
+using VideoSseFormatFn = std::function<std::string(const JobSnapshot&)>;
+
+class VideoSse final : public SseStream {
+  public:
+    static bool attach(JobStore& store, std::string_view job_id, AsyncResponseHandle handle,  // dead-wiring-ok: serve S3 API
+                       std::vector<std::pair<std::string, std::string>> headers = {},
+                       VideoSseFormatFn format_fn = {});
+
+    VideoSse(JobStore& store_in, std::string job_id_in, std::uint64_t watch_id_in,
+             JobSnapshot initial_snapshot_in, std::shared_ptr<AsyncResponseHandle> wake_handle_in,
+             VideoSseFormatFn format_fn_in);
+    ~VideoSse() noexcept override;
+
+    PumpStatus pump(std::string& out) override;
+    void on_disconnect() override;
+
+  private:
+    std::string format_event(const JobSnapshot& snap) const;
+    void detach_watch() noexcept;
+
+    JobStore& store_;
+    std::string job_id_;
+    std::atomic<std::uint64_t> watch_id_{0};
+    JobSnapshot initial_snapshot_;
+    bool emitted_initial_ = false;
+    std::uint64_t last_version_ = 0;
+    std::shared_ptr<AsyncResponseHandle> wake_handle_;
+    VideoSseFormatFn format_fn_;
+};
 
 struct FileReadOps {
     std::function<std::size_t(os::FileReader&, std::span<std::byte>)> read_some;
@@ -57,6 +114,7 @@ class FileReleaseGuard {
 
 struct FileReadState {
     FileReleaseGuard release;
+    ArtifactPin pin;
     os::FileReader file;
     TaskPool* io_pool = nullptr;
     std::function<std::size_t(os::FileReader&, std::span<std::byte>)> read_some;
@@ -73,7 +131,7 @@ struct FileReadState {
     AsyncResponseHandle handle;
 
     FileReadState(TaskPool& io_pool_in, os::FileReader file_in, AsyncResponseHandle handle_in,
-                  FileReadOps ops_in = {});
+                  ArtifactPin pin_in, FileReadOps ops_in = {});
     ~FileReadState() noexcept;
 
     FileReadState(const FileReadState&) = delete;
@@ -84,6 +142,8 @@ class FileBodyStream final : public ResponseStream {
   public:
     FileBodyStream(TaskPool& io_pool_in, os::FileReader file_in, AsyncResponseHandle handle_in,
                    FileReadOps ops_in = {});
+    FileBodyStream(TaskPool& io_pool_in, os::FileReader file_in, AsyncResponseHandle handle_in,
+                   ArtifactPin pin_in, FileReadOps ops_in = {});
     ~FileBodyStream() noexcept override;
 
     PumpStatus pump(std::string& out, std::size_t max_bytes) override;

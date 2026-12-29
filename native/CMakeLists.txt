@@ -288,10 +288,14 @@ target_include_directories(tela_memory_plan_host PUBLIC src include)
 target_link_libraries(tela_memory_plan_host PUBLIC tela_core_host tela_types_host)
 
 add_library(tela_serve_host STATIC
+  src/serve/admin.cpp
+  src/serve/jobs.cpp
+  src/serve/multipart.cpp
   src/serve/protocol.cpp
 )
 tela_apply_warnings(tela_serve_host)
 target_include_directories(tela_serve_host PUBLIC src include)
+target_include_directories(tela_serve_host SYSTEM PUBLIC third_party)
 target_link_libraries(tela_serve_host PUBLIC tela_core_host tela_seppia_serve)
 
 if(TELA_ENABLE_CUDA)
@@ -812,8 +816,12 @@ if(TELA_TESTS)
   tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host)
   tela_add_host_test(planner_properties tests/cpu/gpu/planner_properties.cpp tela_memory_plan_host)
   tela_add_host_test(residency tests/cpu/gpu/residency.cpp tela_memory_plan_host)
+  tela_add_host_test(serve_admin tests/cpu/serve/admin.cpp tela_serve_host)
   tela_add_host_test(serve_async_sse tests/cpu/serve/async_sse.cpp tela_serve_host)
   target_compile_definitions(test_serve_async_sse PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
+  tela_add_host_test(serve_multipart tests/cpu/serve/multipart.cpp tela_serve_host)
+  target_compile_definitions(test_serve_multipart PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
+  tela_add_host_test(serve_queue tests/cpu/serve/queue.cpp tela_serve_host)
   tela_add_host_test(wsl2_wddm_matrix tests/cpu/gpu/wsl2_wddm_matrix.cpp tela_memory_plan_host)
   tela_add_host_test(tokenizer_gemma tests/cpu/text/tokenizer_gemma.cpp tela_text)
   tela_add_host_test(tokenizer_encode_pool_threads_matrix tests/cpu/text/tokenizer_encode_pool_threads_matrix.cpp tela_text)
@@ -842,7 +850,9 @@ if(TELA_TESTS)
     core_log
     core_os_net
     nvml_fault
+    serve_admin
     serve_async_sse
+    serve_queue
     tokenizer_cpu_topology_cgroup
     tokenizer_encode_pool_threads_matrix
     tokenizer_encode_pool_tsan_torture
@@ -854,7 +864,9 @@ if(TELA_TESTS)
   set_tests_properties(
     core_admission
     core_os_net
+    serve_admin
     serve_async_sse
+    serve_queue
     tokenizer_cpu_topology_cgroup
     PROPERTIES RUN_SERIAL TRUE
   )

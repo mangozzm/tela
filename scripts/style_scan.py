@@ -58,6 +58,7 @@ LOADER_PATH_UTF8_FILES: frozenset[str] = frozenset({
     "src/engine/media.cpp",
     "src/engine/media/stream.cpp",
     "src/engine/media/png.cpp",
+    "src/serve/jobs.cpp",
     "src/serve/protocol.cpp",
     "apps/tela/render.cpp",
     "apps/tela/serve/routes.cpp",
@@ -648,9 +649,14 @@ def find_dead_headers(root: Path, pfx: str, changed: set[str] | None) -> list[st
                 txt = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
+            file_roots = (
+                (p.parent, base_dir / "apps" / "tela", *search_roots)
+                if "/apps/" in f"/{rel}"
+                else (p.parent, *search_roots)
+            )
             for m in inc_re.finditer(txt):
                 inc = m.group(1)
-                for origin in (p.parent, *search_roots):
+                for origin in file_roots:
                     cand = origin / inc
                     if cand.is_file():
                         try:

@@ -6,7 +6,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace tela::serve {
 
@@ -45,6 +47,25 @@ using seppia::serve::TaskPool;
 using seppia::serve::WriteBuf;
 using seppia::serve::parse_http_request_head;
 using seppia::serve::random_request_id;
+
+constexpr unsigned char ascii_lower_byte(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+}
+
+constexpr bool ascii_ieq(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (ascii_lower_byte(static_cast<unsigned char>(a[i])) !=
+            ascii_lower_byte(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+constexpr bool ascii_istarts_with(std::string_view s, std::string_view prefix) noexcept {
+    return s.size() >= prefix.size() && ascii_ieq(s.substr(0, prefix.size()), prefix);
+}
 
 class Clock {
   public:
